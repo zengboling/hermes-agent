@@ -4,8 +4,8 @@ Delegate Tool -- Subagent Architecture
 
 Spawns child AIAgent instances with isolated context, inherited toolsets,
 and their own terminal sessions. Supports single-task and batch (parallel)
-modes. Top-level model calls run in the background; orchestrator children
-wait for their own workers so they can synthesize the results.
+modes. Model-initiated calls wait on a completion barrier; explicit framework
+callers can still request background execution for controlled sidecars.
 
 Each child gets:
   - A fresh conversation (no parent history)
@@ -4653,15 +4653,13 @@ def _build_top_level_description() -> str:
         "terminal session, and toolset, and only its final summary returns to "
         "you. Provide 'goal' for a single task or 'tasks' for a parallel batch "
         "(limits and nesting rules are in the parameter descriptions).\n\n"
-        "Runs in the background: dispatch returns immediately with live "
-        "transcript paths, and the completed result (one consolidated message "
-        "for a batch) re-enters the conversation on its own. Do NOT wait or "
-        "poll; continue other work.\n\n"
-        "LIVE ORCHESTRATION: while children run, this tool also controls "
-        "them — action='list' (live children + ids), action='steer' "
-        "(subagent_id + message, redirect without stopping), action='stop' "
-        "(subagent_id, end early; partial result still returns). Steer when "
-        "a live transcript shows a child drifting.\n\n"
+        "MODEL SPAWNS ARE SYNCHRONOUS: this turn blocks until the single child "
+        "or parallel batch finishes and returns one result. Do not duplicate its "
+        "scope. Verify material claims, synthesize them, and send one final "
+        "response. Put independent work into one tasks batch.\n\n"
+        "LIVE ORCHESTRATION: for a framework background child, action='list' "
+        "shows live children, action='steer' redirects one, and action='stop' "
+        "ends one early. Steer when its live transcript shows drift.\n\n"
         "USE FOR: reasoning-heavy subtasks, work that would flood your context "
         "with intermediate data, or independent parallel workstreams.\n"
         "DO NOT USE FOR (use these instead):\n"
@@ -4850,13 +4848,11 @@ DELEGATE_TASK_SCHEMA = {
             "background": {
                 "type": "boolean",
                 "description": (
-                    "DEPRECATED / IGNORED. Top-level single and batch "
-                    "delegations run in the background automatically — you do "
-                    "not need to (and cannot) opt in or out. A single result or "
-                    "consolidated batch result re-enters the conversation when "
-                    "the work finishes; just continue working in the meantime. "
-                    "Setting this has no effect; the parameter remains only for "
-                    "backward compatibility."
+                    "DEPRECATED / IGNORED for model calls. Model-initiated single "
+                    "and batch delegations always wait inside the current turn "
+                    "and return one result after all children finish. Setting "
+                    "this has no effect; the parameter remains only for backward "
+                    "compatibility."
                 ),
             },
             "action": {
@@ -4902,20 +4898,15 @@ from tools.registry import registry, tool_error
 
 
 def _model_background_value(args: dict, parent_agent=None) -> bool:
-    """Background flag for the MODEL-facing dispatch path (registry fallback).
+    """Completion barrier for the MODEL-facing registry fallback.
 
-    Delegations from the top-level agent always run in the background — the
-    model does not choose. This applies to both a single task and a fan-out
-    batch (the whole batch is one async unit that joins on all children and
-    returns one consolidated result). The one
-    exception is a delegation from an orchestrator subagent (depth > 0), which
-    needs its workers' results within its own turn. The live path is
-    ``run_agent._dispatch_delegate_task``; this lambda mirrors it for the rare
-    case the intercept is bypassed. Direct Python callers of ``delegate_task``
-    keep the historical synchronous default.
+    The live path is ``run_agent._dispatch_delegate_task``; this helper mirrors
+    it for the rare case that intercept is bypassed.  Model-supplied
+    ``background`` is deliberately ignored.  Direct framework callers of
+    ``delegate_task`` can still request ``background=True`` explicitly for
+    controlled sidecars such as /review.
     """
-    is_subagent = getattr(parent_agent, "_delegate_depth", 0) > 0
-    return not is_subagent
+    return False
 
 
 _MODEL_HIDDEN_TASK_FIELDS = {"acp_command", "acp_args"}

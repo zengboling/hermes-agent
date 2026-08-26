@@ -8,7 +8,7 @@ description: "Spawn isolated child agents for parallel workstreams with delegate
 
 The `delegate_task` tool spawns child AIAgent instances with isolated context, inherited tool access, and their own terminal sessions. Each child gets a fresh conversation and works independently — only its final summary enters the parent's context.
 
-Top-level model calls run in the background automatically. Hermes returns a handle immediately so the conversation can continue, then posts the result back as a new message. An orchestrator subagent waits for its own workers so it can synthesize their results before returning.
+Model-initiated calls use a completion barrier. The parent turn waits for the single child or the whole parallel batch, receives one aggregate result, verifies it, and sends one final response. The parent must not repeat work it delegated. Framework features such as `/review` can still start an explicit background reviewer that posts back later.
 
 ## Single Task
 
@@ -117,19 +117,20 @@ delegate_task(
 
 ## Batch Mode Details
 
-When a top-level agent provides a `tasks` array, Hermes returns one background handle, runs the subagents in parallel, and posts one consolidated result after every child finishes. An orchestrator subagent waits for its batch in the current turn so it can synthesize the results.
+When an agent provides a `tasks` array, Hermes runs the subagents in parallel, waits for every child, and returns one consolidated result in the current turn. Put independent work into one batch instead of issuing several spawn calls. The parent then verifies material claims and sends one final response.
 
 - **Maximum concurrency:** 3 tasks by default (configurable via `delegation.max_concurrent_children` or the `DELEGATION_MAX_CONCURRENT_CHILDREN` env var; floor of 1, no hard ceiling). Batches larger than the limit return a tool error rather than being silently truncated.
 - **Thread pool:** Uses `ThreadPoolExecutor` with the configured concurrency limit as max workers
 - **Progress display:** In CLI mode, a tree-view shows tool calls from each subagent in real-time with per-task completion lines. In gateway mode, progress is batched and relayed to the parent's progress callback
 - **Result ordering:** Results are sorted by task index to match input order regardless of completion order
-- **Cancellation:** Follow-up messages do not cancel a top-level background batch. `/stop` or closing/resetting the owning session cancels its active children. Synchronous orchestrator children still follow their parent's interrupt state
+- **Cancellation:** `/stop` or closing/resetting the owning session cancels active children. Synchronous children follow their parent's interrupt state
 
-Synchronous single-task delegation from an orchestrator runs directly without thread pool overhead.
+Synchronous single-task delegation runs directly without thread pool overhead.
 
-### Durable background completions
+### Explicit framework background completions
 
-When a background delegation finishes, Hermes stores its completion event in
+Framework features such as `/review` may explicitly request a background
+delegation. When one finishes, Hermes stores its completion event in
 the active profile's `state.db` before publishing it to the normal fresh-turn
 queue. If Hermes restarts after completion but before delivery, the pending
 event is restored and routed through the same ownership checks. Competing
@@ -184,7 +185,7 @@ Note that the pin is global: `delegate_task` has no per-task model parameter, so
 What happens:
 
 1. The last 10 user/assistant messages are snapshotted as the reviewer's starting evidence (tool output and system messages are excluded).
-2. A reviewer subagent is dispatched on the same background delegation rail as `delegate_task` — it gets the full normal subagent toolset (terminal, web, files, browser...), so it actually opens the PR, reads the diff, and runs code rather than judging from the excerpt.
+2. A reviewer subagent is dispatched through the internal explicit-background delegation rail — it gets the full normal subagent toolset (terminal, web, files, browser...), so it actually opens the PR, reads the diff, and runs code rather than judging from the excerpt.
 3. The reviewer inherits the primary agent's working context: any skills the primary agent had loaded (launch-preloaded or via `skill_view` during the session) are named in its briefing with an instruction to load them and judge the work against their conventions. Like every subagent, its system prompt also embeds the workspace's project context files (AGENTS.md / CLAUDE.md / .cursorrules) as binding conventions.
 4. When it finishes, its full review re-enters the same session as a normal background-subagent completion — your primary agent sees it and can act on it (fix the findings, push follow-ups, reply to you).
 
@@ -260,7 +261,7 @@ With a hard cap configured, if a subagent times out having made **zero** API cal
 
 ## Stall Detection for Background Subagents
 
-Background delegations (`delegate_task(background=true)`) are watched by a
+Explicit framework background delegations are watched by a
 **progress-based stall monitor** — on by default, zero config. Unlike a
 wall-clock timeout, it never touches a child that is making progress, no
 matter how long it runs.
@@ -327,7 +328,7 @@ Interrupting a child throws away its in-flight work; often you just want to redi
 
 ### From the parent agent (model-facing)
 
-The parent agent orchestrates its own running children with the same `delegate_task` tool it spawned them with — no separate control tool:
+When a framework feature such as `/review` has started a background child, the parent agent can orchestrate that child with the `delegate_task` control actions — no separate control tool:
 
 ```json
 {"action": "list"}
@@ -397,14 +398,8 @@ delegate_task(
 
 ## Lifetime and Durability
 
-:::warning Background completion durability is not durable execution
-Top-level model-facing `delegate_task` calls run in the background automatically where the session supports later delivery. Hermes returns a handle immediately, and the result re-enters the conversation after the child or batch finishes. Orchestrator subagents wait for their workers in the current turn because they must synthesize those results before returning. Stateless request/response endpoints fall back to synchronous execution when they cannot deliver a detached result later.
-
-- Normal follow-up messages do not cancel background children. `/stop` cancels running background delegations, and closing or resetting the owning session discards its active children.
-- Explicit session close/reset interrupts that session's background children. Closing a TUI viewer of a gateway-owned session does not kill the gateway's work.
-- A Hermes process restart does **not** resume a running child. Its attempt becomes `unknown` because Hermes cannot prove which side effects happened.
-- A child that completed before restart but whose result was not delivered is restored and routed back through the owning session's normal checks.
-- Cancelled children return a structured result (`status="interrupted"`, `exit_reason="interrupted"`), but because the parent was interrupted too, that result often never makes it into a user-visible reply.
+:::warning Completion barriers are not durable execution
+Model-facing `delegate_task` calls wait inside the current turn. Closing or resetting the owning session, `/stop`, or restarting Hermes can interrupt those children. Framework features such as `/review` may explicitly use the background rail; a completed but undelivered background result can be restored after restart, but a child that was still running cannot resume and becomes `unknown` because Hermes cannot prove which external side effects happened.
 
 For **durable execution** that must survive session closure or process restart, use:
 
@@ -418,7 +413,7 @@ For **durable execution** that must survive session closure or process restart, 
 - Subagents inherit the parent's enabled toolsets; the model cannot select or widen them per call
 - **Nested delegation is opt-in** — only `role="orchestrator"` children can delegate further, and only when `max_spawn_depth` is raised from its default of 1 (flat). Disable globally with `orchestrator_enabled: false`.
 - Leaf subagents **cannot** call: `delegate_task`, `clarify`, `memory`, `send_message`, `cronjob`. Orchestrator subagents retain `delegate_task` but keep the other blocks. Both roles retain `execute_code` (programmatic tool calling) so children can batch mechanical work instead of burning reasoning iterations.
-- **Cancellation follows ownership** — `/stop` or closing/resetting the owning session cancels its background children; synchronous descendants under orchestrators follow their parent's interrupt state
+- **Cancellation follows ownership** — `/stop` or closing/resetting the owning session cancels active children, including explicit framework background children; synchronous descendants follow their parent's interrupt state
 - Only the final summary enters the parent's context, keeping token usage efficient
 - Subagents inherit the parent's **API key, provider configuration, and credential pool** (enabling key rotation on rate limits)
 

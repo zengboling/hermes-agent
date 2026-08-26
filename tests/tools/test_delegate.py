@@ -93,8 +93,9 @@ class TestDelegateRequirements(unittest.TestCase):
         self.assertLessEqual(len(desc), 2200)
         # Contracts only the top-level text carries:
         for keyword in (
-            "background",          # async semantics
-            "wait or poll",        # no-poll rule
+            "SYNCHRONOUS",         # completion-barrier semantics
+            "one final response",  # single-delivery contract
+            "one tasks batch",     # one-batch fan-out rule
             "execute_code",        # mechanical-work routing
             "cronjob",             # durable-work routing
             "/stop",               # non-durability warning
@@ -1383,6 +1384,49 @@ class TestDispatchDelegateTask(unittest.TestCase):
         self.assertEqual(captured["goal"], "test")
         self.assertNotIn("acp_command", captured["tasks"][0])
         self.assertNotIn("acp_args", captured["tasks"][0])
+
+    def test_top_level_model_delegation_is_synchronous(self):
+        """A parent cannot answer before its delegated result is available."""
+        import run_agent
+
+        captured = {}
+
+        def fake_delegate_task(**kwargs):
+            captured.update(kwargs)
+            return '{"results": []}'
+
+        parent = _make_mock_parent(depth=0)
+        with patch("tools.delegate_tool.delegate_task", fake_delegate_task):
+            result = run_agent.AIAgent._dispatch_delegate_task(
+                parent,
+                {"goal": "test", "background": True},
+            )
+
+        self.assertEqual(result, '{"results": []}')
+        self.assertIs(captured["background"], False)
+
+    def test_orchestrator_model_delegation_is_synchronous(self):
+        """Nested orchestrators use the same completion barrier."""
+        import run_agent
+
+        captured = {}
+
+        def fake_delegate_task(**kwargs):
+            captured.update(kwargs)
+            return '{"results": []}'
+
+        parent = _make_mock_parent(depth=1)
+        with patch("tools.delegate_tool.delegate_task", fake_delegate_task):
+            run_agent.AIAgent._dispatch_delegate_task(parent, {"goal": "test"})
+
+        self.assertIs(captured["background"], False)
+
+    def test_registry_fallback_model_delegation_is_synchronous(self):
+        """The registry fallback cannot restore detached model execution."""
+        from tools.delegate_tool import _model_background_value
+
+        self.assertIs(_model_background_value({"background": True}, _make_mock_parent(0)), False)
+        self.assertIs(_model_background_value({"background": True}, _make_mock_parent(1)), False)
 
 class TestDelegateEventEnum(unittest.TestCase):
     """Tests for DelegateEvent enum and back-compat aliases."""

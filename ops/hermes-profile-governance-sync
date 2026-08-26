@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Idempotently apply Boling's installation-wide governance to every Hermes profile."""
+from __future__ import annotations
+
+import fcntl
+import sys
+from pathlib import Path
+
+HERMES_ROOT = Path("/root/.hermes")
+LOCK_PATH = HERMES_ROOT / ".profile-governance-sync.lock"
+PROFILES_ROOT = HERMES_ROOT / "profiles"
+
+PROFILE_GOVERNANCE_MD = """## 强制文件交付规则（所有 Profile）
+
+若生成任何文件，且该文件至少一项用途为供博凌查看，则不得在 Slack 回复中仅给出或要求其自行访问本地文件路径；必须将文件作为 Slack 原生附件实际发送至当前对话／线程，并验证发送成功。
+
+- 优先使用已连接的 Slack MCP 文件上传工具；若官方 Slack MCP 未提供上传工具，则必须使用 Hermes 原生 Slack 附件投递能力（`MEDIA:<absolute_path>`、`hermes send --to \"slack:<channel_id>:<thread_ts>\" \"MEDIA:<absolute_path>\"` 或等价的 `files_upload_v2` 路径），不得退化为仅报告路径。
+- 文件数 `1–10`：一条 Slack 消息发送。
+- 文件数 `11–20`：最多拆为两条 Slack 消息，每条最多十个文件。
+- 文件数 `>20`：先打包为单一归档文件，再将归档作为 Slack 附件发送。
+- 此规则仅适用于至少一项用途为供博凌查看之文件；纯内部临时文件、缓存及仅供程序消费之中间产物不必发送。
+
+## Slack 排版禁令
+
+Slack 回复永不得使用纯文本或 Markdown 手工组装表格；禁用空格、制表符、竖线及代码块固定宽度对齐多列数据，亦禁用 Markdown pipe table。需呈现多项数据、对比项或清单时，改用标题配项目符号、编号或逐项字段；不得因数据量大而退回纯文本 table。
+
+## 子代理单次交付规范（所有 Profile）
+
+- 仅在复杂分析、上下文隔离、独立并行研究、交叉审计或大量中间输出会污染主会话时使用 `delegate_task`。
+- 单次工具调用、机械多步操作、需要用户交互的任务不得委派；分别使用直接工具、`execute_code` 或由主 Agent 处理。
+- 可独立并行的同一波任务必须放入一个 `tasks` batch，不得连续零散派出多批同类子代理。
+- 主 Agent 不得重复执行已委派范围。模型侧委派使用同步完成屏障：等待全部子代理完成、一次聚合结果后再继续。
+- 子代理结果是自述，不是已证事实。外部写入、上传、生产状态及数量必须由主 Agent 读回验证。
+- 子代理全部完成前不得生成完成性结论、最终报告或交付附件；结果回收、核验和整合后只交付一次最终版本。
+- `/review` 等由用户明确启动的后台审查属于独立复核；结果返回时必须明确标注，不得伪装成原任务的第二份最终报告。
+
+## 跨 Profile 项目认知与记忆协作（所有 Profile）
+
+本机各 Profile 之任务、会话、本地记忆与 Hindsight Bank 彼此隔离，但并非互不相知。当前职责索引如下；它仅用于发现相关上下文与路由，不改变各 Profile 原有职责：
+
+- `default`：通用事务、总入口与跨领域路由。
+- `boling`：博凌个人事务、成长、学习、计划与私人生活管理。
+- `bohai`：与博海（Bohai）合作的项目管理、研发与事务对接。
+- `breader`：将复杂输入转化为结论前置、易懂、可直接使用的报告。
+- `devlead`：技术研发、系统架构与代码 Lead 工作。
+- `devops`：AI 中转站（CPA、New API、Sub2API、LiteLLM 等）及 VPS 基础设施运维。
+- `donge`：与东哥／王文东／Vicent 合作的项目与事务。
+- `family`：家庭、亲友及个人事务总控；生产运维仍归 `devops`。
+- `greg`：与 Greg Chan 合作的项目与事务。
+- `mumu`：Multica AI（线上、本地及插件开发）相关工作。
+- `nono`：Notion 高级架构、治理、迁移、`notion-project-manage-mcp` 研发与生产验收；各 Profile 仍可作普通 Notion 操作。
+- `paperclip`：Paperclip AI 应用体系、公司治理、Agent、任务、Adapter、Plugin、版本、发布及应用级运维；共享 VPS、网络、存储、数据库、DNS、TLS 与容器基础设施仍归 `devops`。
+- `toptal`：Toptal 求职、自由职业及相关项目。
+- `ucloud`：优云智算平台相关工作。
+- `vivian`：Vivian（老婆）及相关家庭项目、笔记与任务。
+- `yoyo`：YouTube 相关工作。
+
+### 记忆共享契约
+
+1. 每次接到任务、发现跨域依赖、形成可长期复用之已核验事实或准备结束任务时，须主动判断：是否应从其他 Profile 获取相关记忆，及是否应把本任务记忆分享给特定 Profile。不得等博凌提醒。
+2. 若相关，须使用现有可用机制检索源 Profile 的 Hindsight、会话或本地记忆，并按需双向分享；任一方皆可发起、接收及回馈。所谓“双向”是双方均有发起权，不是把同一内容机械复制两遍。
+3. 只共享与目标 Profile 职责直接相关、经核验、可长期复用且最小必要之摘要。须保留来源 Profile、任务／项目、事实时间或复核条件；写入 Hindsight 时遵守既有 LLM 审核、去重及显式 `task:*`、`type:*`、`profile:*` 标签规则。
+4. 禁止共享密钥、Token、密码、私钥、原始对话、原始日志、数据库／API dump、不必要的个人隐私、未经证实推断及短期任务进度。时效性状态须先查 live source，不得以旧记忆冒充现况。
+5. 收到共享记忆仅代表获得背景，不改变职责、项目所有权或操作权限；知识相关性不等于任务所有权。发现跨域事项时可指出应路由给谁，但不得自行接管。
+6. 本规则仅授权“记忆发现与双向共享”。任何跨 Profile 任务协作、委派、代写、共同执行、修改他方配置／工作区／任务／Kanban／Cron、发送外部消息或生产操作，均须博凌另行明确指令；不得把记忆共享解释为任务协作授权。
+"""
+
+
+def append_profile_governance(text: str) -> str:
+    base = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    marker = "## 强制文件交付规则（所有 Profile）"
+    format_marker = "## Slack 排版禁令"
+    delegation_marker = "## 子代理单次交付规范（所有 Profile）"
+    positions = [
+        p
+        for p in (
+            base.find(marker),
+            base.find(format_marker),
+            base.find(delegation_marker),
+        )
+        if p >= 0
+    ]
+    if positions:
+        base = base[:min(positions)]
+    base = base.rstrip()
+    rule = PROFILE_GOVERNANCE_MD.strip()
+    if base:
+        return f"{base}\n\n{rule}\n"
+    return rule + "\n"
+
+
+def main() -> int:
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+
+        homes: list[tuple[str, Path]] = [("default", HERMES_ROOT)]
+        if PROFILES_ROOT.is_dir():
+            homes.extend(
+                (entry.name, entry)
+                for entry in sorted(PROFILES_ROOT.iterdir())
+                if entry.is_dir()
+            )
+
+        updated: list[str] = []
+        missing: list[str] = []
+        errors: list[str] = []
+        for name, home in homes:
+            soul = home / "SOUL.md"
+            if not soul.is_file():
+                # A newly-created profile may briefly exist before Hermes seeds
+                # SOUL.md. The next timer tick will catch it; do not write a
+                # governance-only file that could suppress the normal persona.
+                missing.append(name)
+                continue
+            try:
+                original = soul.read_text(encoding="utf-8")
+                governed = append_profile_governance(original)
+                if governed != original:
+                    soul.write_text(governed, encoding="utf-8")
+                    updated.append(name)
+            except Exception as exc:
+                errors.append(f"{name}:{exc}")
+
+        print(
+            f"profiles={len(homes)} updated={len(updated)} "
+            f"missing={len(missing)} errors={len(errors)}"
+        )
+        if updated:
+            print("updated=" + ",".join(updated))
+        if missing:
+            print("missing=" + ",".join(missing))
+        if errors:
+            print("errors=" + " | ".join(errors), file=sys.stderr)
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

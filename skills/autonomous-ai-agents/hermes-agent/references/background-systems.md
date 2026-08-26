@@ -11,13 +11,15 @@ Spawn a subagent with an isolated context + terminal session.
 - **Single:** `delegate_task(goal, context)`.
 - **Batch:** `delegate_task(tasks=[{goal, ...}, ...])` runs children in
   parallel, capped by `delegation.max_concurrent_children` (default 3).
-- **Background:** `delegate_task(background=true)` returns a handle
-  immediately and keeps the parent loop going; the child's result
-  re-enters the conversation as a new turn when it finishes.
+- **Model calls:** wait for the single child or whole parallel batch and return
+  one aggregate result in the current turn. The parent must not duplicate the
+  delegated scope and should send one final response after verification.
+- **Explicit framework background:** features such as `/review` may call
+  `delegate_task(background=true)` internally; the result re-enters later.
 - **Roles:** `leaf` (default; cannot re-delegate) vs `orchestrator`
   (can spawn its own workers, bounded by `delegation.max_spawn_depth`).
-- **Not durable.** A backgrounded child is still process-local — if the
-  parent process exits, the child is lost. For work that must outlive
+- **Not durable.** A child is still process-local — if the parent process
+  exits, the child is lost. For work that must outlive
   the process, use `cronjob` or
   `terminal(background=True, notify_on_complete=True)`.
 
